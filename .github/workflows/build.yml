@@ -1,39 +1,115 @@
-name: Build Android APK
+name: Build Expo Android APK
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
     steps:
-      - name: "Unzip project"
-        run: unzip your-expo-project.zip -d project
-      - name: "Checkout"
-        uses: actions/checkout@v3
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          path: project
-      - name: "Setup Node.js"
-        uses: actions/setup-node@v3
-        with:
-          node-version: 18.x
-      - name: "Setup EAS CLI"
-        uses: mishkeTz/expo-github-actions@v1
-        with:
-          eas-version: latest
-          token: ${{ secrets.EXPO_TOKEN }}
-      - name: "Install dependencies"
-        run: cd project && yarn install
-      - name: "Build APK"
-        run: cd project && eas build --platform android --profile preview --non-interactive --output=apk
-      - name: "Download build artifact"
+          node-version: "22"
+
+      - name: Extract Expo project
         run: |
-          cd project
-          eas build:list --platform android --limit 1 --json > build.json
-          BUILD_URL=$(jq -r '.[0].artifacts.buildUrl' build.json)
-          curl -o app.apk "$BUILD_URL"
-      - name: "Upload APK as artifact"
-        uses: actions/upload-artifact@v3
+          set -euo pipefail
+          test -f mapping-creator-android.zip
+          mkdir -p extracted
+          unzip -q -o mapping-creator-android.zip -d extracted
+
+          PACKAGE_JSON=$(find extracted -type f -name package.json \
+            -not -path "*/node_modules/*" -print -quit)
+
+          test -n "$PACKAGE_JSON"
+          PROJECT_DIR=$(dirname "$PACKAGE_JSON")
+          echo "EXPO_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          cd "$EXPO_PROJECT_DIR"
+          npm install --no-audit --no-fund
+
+      - name: Install EAS CLI
+        run: npm install --global eas-cli
+
+      - name: Configure APK profile
+        run: |
+          set -euo pipefail
+          cd "$EXPO_PROJECT_DIR"
+
+          node <<'NODE'
+          const fs = require("node:fs");
+          const path = "eas.json";
+          const config = fs.existsSync(path)
+            ? JSON.parse(fs.readFileSync(path, "utf8"))
+            : {};
+
+          config.build ||= {};
+          config.build.preview ||= {};
+          config.build.preview.distribution = "internal";
+          config.build.preview.android ||= {};
+          config.build.preview.android.buildType = "apk";
+
+          fs.writeFileSync(path, JSON.stringify(config, null, 2) + "\n");
+          NODE
+
+      - name: Verify Expo token
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${EXPO_TOKEN:-}"
+          eas whoami
+
+      - name: Create or link Expo project
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$EXPO_PROJECT_DIR"
+          eas init --non-interactive --force
+
+      - name: Build APK
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$EXPO_PROJECT_DIR"
+          eas build \
+            --platform android \
+            --profile preview \
+            --non-interactive \
+            --wait
+
+      - name: Download APK
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$EXPO_PROJECT_DIR"
+          eas build:download \
+            --platform android \
+            --latest \
+            --path "$GITHUB_WORKSPACE/app.apk"
+          test -s "$GITHUB_WORKSPACE/app.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
-          name: app-apk
-          path: project/app.apk
+          name: mapping-creator-apk
+          path: app.apk
+          if-no-files-found: error
+          retention-days: 30
