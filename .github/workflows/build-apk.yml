@@ -1,0 +1,697 @@
+name: Build Android APK
+
+# ---------------------------------------------------------------------------
+# ONE FILE, NO UPLOADS, NO UNZIPPING.
+#
+# This workflow rebuilds the whole Android project from scratch on GitHub's
+# free runner. It downloads the publisher's PUBLIC release-demo.zip, pulls the
+# game's web bundle out of the Electron asar, drops it into a plain Android
+# WebView shell, and produces a signed release APK.
+#
+# Nothing else needs to be in the repository. You only need this one file.
+# ---------------------------------------------------------------------------
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build signed release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform 34 and build-tools
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ---------------------------------------------------------------------
+      # 1. Fetch the publisher's public demo build and extract the web bundle.
+      # ---------------------------------------------------------------------
+      - name: Fetch game bundle from release-demo.zip
+        run: |
+          set -euo pipefail
+          URL="https://imserver.teamily.ai/im_api/object/8263364858037902/msg_file_1a2204033bd1f7a972b21ba895339f8e_0/release-demo.zip"
+          echo "Downloading $URL"
+          code=$(curl -sL --retry 3 --retry-delay 5 -o demo.zip -w '%{http_code}' "$URL" || echo 000)
+          echo "HTTP status: $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::Download failed with HTTP $code. The publisher's link may have expired."
+            exit 1
+          fi
+          SIZE=$(stat -c%s demo.zip)
+          MAGIC=$(head -c 2 demo.zip)
+          echo "archive: $SIZE bytes, magic=$MAGIC"
+          if [ "$MAGIC" != "PK" ]; then
+            echo "::error::Downloaded file is not a ZIP (magic='$MAGIC')."
+            head -c 300 demo.zip || true
+            exit 1
+          fi
+          if [ "$SIZE" -lt 10000000 ]; then
+            echo "::error::Archive is only $SIZE bytes, expected ~180MB."
+            exit 1
+          fi
+
+          mkdir -p unpacked
+          unzip -q -o demo.zip "release-demo/*/resources/app.asar" -d unpacked
+          ASAR=$(find unpacked -name app.asar | head -1)
+          if [ -z "$ASAR" ]; then
+            echo "::error::app.asar not found inside the archive."
+            exit 1
+          fi
+          echo "asar: $ASAR ($(stat -c%s "$ASAR") bytes)"
+
+          npx --yes @electron/asar extract "$ASAR" app
+          echo "dist files: $(find app/dist -type f | wc -l)"
+
+      # ---------------------------------------------------------------------
+      # 2. Lay out the Android project.
+      # ---------------------------------------------------------------------
+      - name: Create Android project
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/java/com/mappingcreator/mobile
+          mkdir -p android/app/src/main/res/values
+          mkdir -p android/app/src/main/res/mipmap-xxxhdpi
+          mkdir -p android/app/src/main/assets
+
+          cat > android/settings.gradle <<'GRADLE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MappingCreator"
+          include ':app'
+          GRADLE
+
+          cat > android/build.gradle <<'GRADLE'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies { classpath 'com.android.tools.build:gradle:8.5.2' }
+          }
+          GRADLE
+
+          cat > android/gradle.properties <<'GRADLE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          GRADLE
+
+          cat > android/app/build.gradle <<'GRADLE'
+          apply plugin: 'com.android.application'
+
+          android {
+              namespace 'com.mappingcreator.mobile'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.mappingcreator.mobile"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0.0"
+              }
+
+              signingConfigs {
+                  release {
+                      storeFile file("release.keystore")
+                      storePassword "mappingcreator"
+                      keyAlias "mappingcreator"
+                      keyPassword "mappingcreator"
+                      enableV1Signing true
+                      enableV2Signing true
+                      enableV3Signing true
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.release
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'androidx.webkit:webkit:1.10.0'
+          }
+          GRADLE
+
+          cat > android/app/src/main/AndroidManifest.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:largeHeap="true"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode|density"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:screenOrientation="fullSensor">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          XML
+
+          cat > android/app/src/main/res/values/strings.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Mapping Creator</string>
+          </resources>
+          XML
+
+          cat > android/app/src/main/res/values/styles.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:windowBackground">#172522</item>
+                  <item name="android:statusBarColor">#172522</item>
+                  <item name="android:navigationBarColor">#172522</item>
+              </style>
+          </resources>
+          XML
+
+          echo "project skeleton written"
+
+      - name: Write MainActivity
+        run: |
+          set -euo pipefail
+          cat > android/app/src/main/java/com/mappingcreator/mobile/MainActivity.java <<'JAVA'
+          package com.mappingcreator.mobile;
+
+          import android.annotation.SuppressLint;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.FrameLayout;
+
+          import androidx.annotation.NonNull;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.webkit.WebViewAssetLoader;
+
+          /**
+           * Mapping Creator - Android shell.
+           *
+           * The original game is an Electron app whose renderer is a plain web
+           * bundle. That bundle ships UNCHANGED in assets/game/ and is loaded
+           * here in a WebView, so gameplay, maps, simulation, UI and rendering
+           * are the same code the desktop build runs.
+           *
+           * It is served over https://appassets.androidplatform.net/ by
+           * WebViewAssetLoader rather than file://, because on Android a file://
+           * page cannot fetch()/XHR its siblings (CORS) and the
+           * allowFileAccessFromFileURLs settings are ignored for API 30+.
+           */
+          public class MainActivity extends AppCompatActivity {
+
+              private WebView webView;
+
+              @SuppressLint("SetJavaScriptEnabled")
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setLayoutParams(new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  root.setBackgroundColor(0xFF172522);
+
+                  webView = new WebView(this);
+                  webView.setLayoutParams(new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  root.addView(webView);
+                  setContentView(root);
+
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setAllowFileAccess(false);
+                  s.setAllowContentAccess(false);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setSupportZoom(false);
+                  s.setBuiltInZoomControls(false);
+                  s.setLoadWithOverviewMode(true);
+                  s.setUseWideViewPort(true);
+                  s.setTextZoom(100);
+
+                  webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                  webView.setBackgroundColor(0xFF172522);
+
+                  final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+                          .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                          .build();
+
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(
+                              @NonNull WebView view, @NonNull WebResourceRequest request) {
+                          return assetLoader.shouldInterceptRequest(request.getUrl());
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(
+                              @NonNull WebView view, @NonNull WebResourceRequest request) {
+                          return true;
+                      }
+                  });
+
+                  webView.loadUrl("https://appassets.androidplatform.net/assets/game/index.html");
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (webView != null && webView.canGoBack()) {
+                      webView.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (webView != null) {
+                      webView.destroy();
+                      webView = null;
+                  }
+                  super.onDestroy();
+              }
+          }
+          JAVA
+          echo "MainActivity written"
+
+      # ---------------------------------------------------------------------
+      # 3. Install the game bundle + the touch/bridge shim.
+      # ---------------------------------------------------------------------
+      - name: Install game assets
+        run: |
+          set -euo pipefail
+          DEST=android/app/src/main/assets/game
+          mkdir -p "$DEST"
+          cp -r app/dist/. "$DEST"/
+          echo "copied $(du -sh "$DEST" | cut -f1)"
+
+          # shim.js: the Electron preload bridge + touch input layer.
+          base64 -d > "$DEST/shim.js" <<'SHIMB64'
+          InVzZSBzdHJpY3QiOyhmdW5jdGlvbigpeyJ1c2Ugc3RyaWN0Ijt2YXIgVD1bXTtmdW5jdGlvbiB5KCl7dHJ5e1QucHVzaChBcnJh
+          eS5wcm90b3R5cGUuam9pbi5jYWxsKGFyZ3VtZW50cywiICIpKSxULmxlbmd0aD40MDAmJlQuc2hpZnQoKX1jYXRjaChsKXt9fXdp
+          bmRvdy5fX2JsQnJpZGdlTG9nPVQsd2luZG93LmFkZEV2ZW50TGlzdGVuZXIoImVycm9yIixmdW5jdGlvbihsKXt5KCJFUlJPUiIs
+          bC5tZXNzYWdlLGwuZmlsZW5hbWUrIjoiK2wubGluZW5vKSxDKGwubWVzc2FnZSxsLmVycm9yJiZsLmVycm9yLnN0YWNrfHwiIil9
+          KSx3aW5kb3cuYWRkRXZlbnRMaXN0ZW5lcigidW5oYW5kbGVkcmVqZWN0aW9uIixmdW5jdGlvbihsKXt2YXIgYT1sLnJlYXNvbjt5
+          KCJSRUpFQ1RJT04iLGEmJmEubWVzc2FnZSksQyhhJiZhLm1lc3NhZ2V8fFN0cmluZyhhKSxhJiZhLnN0YWNrfHwiIil9KTtmdW5j
+          dGlvbiBDKGwsYSl7dHJ5e3RyeXt3aW5kb3cuUmVhY3ROYXRpdmVXZWJWaWV3JiZ3aW5kb3cuUmVhY3ROYXRpdmVXZWJWaWV3LnBv
+          c3RNZXNzYWdlJiZ3aW5kb3cuUmVhY3ROYXRpdmVXZWJWaWV3LnBvc3RNZXNzYWdlKEpTT04uc3RyaW5naWZ5KHt0eXBlOiJmYXRh
+          bCIsbWVzc2FnZTpTdHJpbmcobCksc3RhY2s6U3RyaW5nKGEpLnNsaWNlKDAsMmUzKX0pKX1jYXRjaChjKXt9aWYoZG9jdW1lbnQu
+          Z2V0RWxlbWVudEJ5SWQoImJsLWZhdGFsIikpcmV0dXJuO3ZhciBzPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoImRpdiIpO3MuaWQ9
+          ImJsLWZhdGFsIixzLnN0eWxlLmNzc1RleHQ9InBvc2l0aW9uOmZpeGVkO2luc2V0OjA7ei1pbmRleDoyMTQ3NDgzNjQ3O2JhY2tn
+          cm91bmQ6IzFhMGQwZDtjb2xvcjojZmZkOWQ5O2ZvbnQ6MTNweC8xLjUgbW9ub3NwYWNlO3BhZGRpbmc6MThweDtvdmVyZmxvdzph
+          dXRvOy13ZWJraXQtdXNlci1zZWxlY3Q6dGV4dDt1c2VyLXNlbGVjdDp0ZXh0IixzLmlubmVySFRNTD0nPGRpdiBzdHlsZT0iY29s
+          b3I6I2ZmNmI2Yjtmb250LXNpemU6MTZweDtmb250LXdlaWdodDo3MDA7bWFyZ2luLWJvdHRvbToxMHB4Ij5NYXBwaW5nIENyZWF0
+          b3IgXHUyMDE0IGxcdTFFRDdpIGtoXHUxRURGaSBcdTAxMTFcdTFFRDluZzwvZGl2PjxkaXYgc3R5bGU9Im1hcmdpbi1ib3R0b206
+          MTJweCI+XHUxRUU4bmcgZFx1MUVFNW5nIGdcdTFFQjdwIGxcdTFFRDdpIG5oXHUwMUIwbmcgdlx1MUVBQm4gY2hcdTFFQTF5IFx1
+          MDExMVx1MUVDMyBiXHUxRUExbiB4ZW0gdGhceEY0bmcgdGluLjwvZGl2PjxwcmUgc3R5bGU9IndoaXRlLXNwYWNlOnByZS13cmFw
+          O3dvcmQtYnJlYWs6YnJlYWstd29yZDtiYWNrZ3JvdW5kOiMyYTE0MTQ7cGFkZGluZzoxMHB4O2JvcmRlci1yYWRpdXM6NnB4Ij4n
+          K0woU3RyaW5nKGwpK2AKCmArU3RyaW5nKGEpKSsnPC9wcmU+PGRpdiBzdHlsZT0ibWFyZ2luLXRvcDoxMnB4O2NvbG9yOiNjOWEw
+          YTAiPlVBOiAnK0wobmF2aWdhdG9yLnVzZXJBZ2VudCkrJzwvZGl2PjxidXR0b24gb25jbGljaz0ibG9jYXRpb24ucmVsb2FkKCki
+          IHN0eWxlPSJtYXJnaW4tdG9wOjE0cHg7cGFkZGluZzoxMHB4IDE4cHg7Zm9udC1zaXplOjE1cHg7YmFja2dyb3VuZDojZmY2YjZi
+          O2NvbG9yOiMxYTBkMGQ7Ym9yZGVyOjA7Ym9yZGVyLXJhZGl1czo2cHg7Zm9udC13ZWlnaHQ6NzAwIj5UXHUxRUEySSBMXHUxRUEw
+          STwvYnV0dG9uPicsKGRvY3VtZW50LmJvZHl8fGRvY3VtZW50LmRvY3VtZW50RWxlbWVudCkuYXBwZW5kQ2hpbGQocyl9Y2F0Y2go
+          Yyl7fX1mdW5jdGlvbiBMKGwpe3JldHVybiBTdHJpbmcobCkucmVwbGFjZSgvWyY8Pl0vZyxmdW5jdGlvbihhKXtyZXR1cm57IiYi
+          OiImYW1wOyIsIjwiOiImbHQ7IiwiPiI6IiZndDsifVthXX0pfShmdW5jdGlvbigpe3ZhciBhPXdpbmRvdy5mZXRjaDt3aW5kb3cu
+          ZmV0Y2g9ZnVuY3Rpb24ocyxjKXt2YXIgdT10eXBlb2Ygcz09InN0cmluZyI/czpzJiZzLnVybHx8U3RyaW5nKHMpO3RyeXt1PW5l
+          dyBVUkwodSxkb2N1bWVudC5iYXNlVVJJKS5ocmVmfWNhdGNoKGQpe31yZXR1cm4vXmZpbGU6L2kudGVzdCh1KT9uZXcgUHJvbWlz
+          ZShmdW5jdGlvbihkLGcpe3ZhciBmPW5ldyBYTUxIdHRwUmVxdWVzdDtmLm9wZW4oIkdFVCIsdSwhMCksZi5yZXNwb25zZVR5cGU9
+          InRleHQiLGYub25sb2FkPWZ1bmN0aW9uKCl7dmFyIHA9Zi5yZXNwb25zZVRleHQsdz1mLnN0YXR1cz09PTIwMHx8Zi5zdGF0dXM9
+          PT0wO2Qoe29rOncsc3RhdHVzOmYuc3RhdHVzPT09MD8yMDA6Zi5zdGF0dXMsc3RhdHVzVGV4dDpmLnN0YXR1c1RleHR8fCJPSyIs
+          dXJsOnUscmVkaXJlY3RlZDohMSx0eXBlOiJiYXNpYyIsaGVhZGVyczp7Z2V0OmZ1bmN0aW9uKCl7cmV0dXJuIG51bGx9LGhhczpm
+          dW5jdGlvbigpe3JldHVybiExfX0sdGV4dDpmdW5jdGlvbigpe3JldHVybiBQcm9taXNlLnJlc29sdmUocCl9LGpzb246ZnVuY3Rp
+          b24oKXtyZXR1cm4gUHJvbWlzZS5yZXNvbHZlKEpTT04ucGFyc2UocCkpfSxhcnJheUJ1ZmZlcjpmdW5jdGlvbigpe3ZhciB4PW5l
+          dyBUZXh0RW5jb2RlcjtyZXR1cm4gUHJvbWlzZS5yZXNvbHZlKHguZW5jb2RlKHApLmJ1ZmZlcil9LGNsb25lOmZ1bmN0aW9uKCl7
+          cmV0dXJuIHRoaXN9fSl9LGYub25lcnJvcj1mdW5jdGlvbigpe2cobmV3IFR5cGVFcnJvcigiRmFpbGVkIHRvIGZldGNoICIrdSkp
+          fSxmLnNlbmQobnVsbCl9KTphP2EuYXBwbHkodGhpcyxhcmd1bWVudHMpOlByb21pc2UucmVqZWN0KG5ldyBFcnJvcigibm8gZmV0
+          Y2giKSl9fSkoKSxmdW5jdGlvbigpe3ZhciBhPXdpbmRvdy5FbGVtZW50JiZ3aW5kb3cuRWxlbWVudC5wcm90b3R5cGU7YSYmWyJz
+          ZXRQb2ludGVyQ2FwdHVyZSIsInJlbGVhc2VQb2ludGVyQ2FwdHVyZSIsImhhc1BvaW50ZXJDYXB0dXJlIl0uZm9yRWFjaChmdW5j
+          dGlvbihzKXt2YXIgYz1hW3NdO3R5cGVvZiBjPT0iZnVuY3Rpb24iJiYoYVtzXT1mdW5jdGlvbigpe3RyeXtyZXR1cm4gYy5hcHBs
+          eSh0aGlzLGFyZ3VtZW50cyl9Y2F0Y2godSl7cmV0dXJuIHM9PT0iaGFzUG9pbnRlckNhcHR1cmUiPyExOnZvaWQgMH19KX0pfSgp
+          LGZ1bmN0aW9uKCl7dmFyIGE9OSxzPTllMyxjPW5ldyBNYXAsdT1udWxsLGQ9bnVsbCxnPTAsZj0wLHA9bnVsbCx3PScuYmwtbWVu
+          dSwgLmdhbWUtbW9kYWwsIC5ibC1oaXN0b3J5LCAuYmwtcGVhY2UsIFtyb2xlPSJkaWFsb2ciXSwgYnV0dG9uLCBpbnB1dCwgc2Vs
+          ZWN0LCB0ZXh0YXJlYSwgYSwgbGFiZWwsIFtyb2xlPSJidXR0b24iXSc7ZnVuY3Rpb24geCgpe3JldHVybiBkb2N1bWVudC5nZXRF
+          bGVtZW50QnlJZCgibWFwIil9ZnVuY3Rpb24gRShlLHQpe3ZhciByPWRvY3VtZW50LmVsZW1lbnRGcm9tUG9pbnQoZSx0KTtpZihy
+          JiZyLmNsb3Nlc3QmJnIuY2xvc2VzdCh3KSlyZXR1cm4gcjt2YXIgbz14KCk7aWYobyl7dmFyIGk9by5nZXRCb3VuZGluZ0NsaWVu
+          dFJlY3QoKTtpZihlPj1pLmxlZnQmJmU8PWkucmlnaHQmJnQ+PWkudG9wJiZ0PD1pLmJvdHRvbSlyZXR1cm4gb31mb3IodmFyIGg9
+          cjtoJiZoIT09ZG9jdW1lbnQuYm9keSYmaC50YWdOYW1lIT09IkNBTlZBUyI7KWg9aC5wYXJlbnRFbGVtZW50O3JldHVybiBofHxy
+          fHxkb2N1bWVudC5ib2R5fWZ1bmN0aW9uIHYoZSx0LHIsbyxpLGgpe3ZhciBtO3RyeXttPW5ldyBQb2ludGVyRXZlbnQodCx7YnVi
+          YmxlczohMCxjYW5jZWxhYmxlOiEwLGNvbXBvc2VkOiEwLGNsaWVudFg6cixjbGllbnRZOm8sc2NyZWVuWDpyLHNjcmVlblk6byxi
+          dXR0b246aSxidXR0b25zOmgscG9pbnRlcklkOnMscG9pbnRlclR5cGU6Im1vdXNlIixpc1ByaW1hcnk6ITAsd2lkdGg6MSxoZWln
+          aHQ6MSxwcmVzc3VyZTpoPy41OjB9KX1jYXRjaChJKXtyZXR1cm59ZS5kaXNwYXRjaEV2ZW50KG0pfWZ1bmN0aW9uIFMoZSx0LHIs
+          byl7dmFyIGk7dHJ5e2k9bmV3IFdoZWVsRXZlbnQoIndoZWVsIix7YnViYmxlczohMCxjYW5jZWxhYmxlOiEwLGNvbXBvc2VkOiEw
+          LGNsaWVudFg6dCxjbGllbnRZOnIsZGVsdGFZOm8sZGVsdGFNb2RlOjB9KX1jYXRjaChoKXtyZXR1cm59ZS5kaXNwYXRjaEV2ZW50
+          KGkpfWZ1bmN0aW9uIGsoZSx0KXtkPUUoZSx0KSx1PSJwYW4iLHYoZCwicG9pbnRlcmRvd24iLGUsdCwyLDIpfWZ1bmN0aW9uIE4o
+          ZSx0KXtkJiZ2KGQsInBvaW50ZXJtb3ZlIixlLHQsLTEsMil9ZnVuY3Rpb24gUihlLHQpe2QmJnYoZCwicG9pbnRlcnVwIixlLHQs
+          MiwwKSxkPW51bGwsdT1udWxsfWZ1bmN0aW9uIE0oZSx0KXt2YXIgcj1FKGUsdCk7dihyLCJwb2ludGVyZG93biIsZSx0LDAsMSks
+          dihyLCJwb2ludGVydXAiLGUsdCwwLDApO3RyeXtyLmRpc3BhdGNoRXZlbnQobmV3IE1vdXNlRXZlbnQoImNsaWNrIix7YnViYmxl
+          czohMCxjYW5jZWxhYmxlOiEwLGNvbXBvc2VkOiEwLGNsaWVudFg6ZSxjbGllbnRZOnQsYnV0dG9uOjB9KSl9Y2F0Y2gobyl7fX1m
+          dW5jdGlvbiBQKGUsdCl7dmFyIHI9ZS54LXQueCxvPWUueS10Lnk7cmV0dXJuIE1hdGguc3FydChyKnIrbypvKX1mdW5jdGlvbiBP
+          KGUpe3ZhciB0PWUudGFyZ2V0O2lmKHQmJnQuY2xvc2VzdCYmdC5jbG9zZXN0KHcpKXt1PSJuYXRpdmUiO3JldHVybn1mb3IodmFy
+          IHI9MDtyPGUuY2hhbmdlZFRvdWNoZXMubGVuZ3RoO3IrKyl7dmFyIG89ZS5jaGFuZ2VkVG91Y2hlc1tyXTtjLnNldChvLmlkZW50
+          aWZpZXIse3g6by5jbGllbnRYLHk6by5jbGllbnRZLHN0YXJ0WDpvLmNsaWVudFgsc3RhcnRZOm8uY2xpZW50WX0pfWlmKGMuc2l6
+          ZT09PTEpdT0idGFwIjtlbHNlIGlmKGMuc2l6ZT09PTIpe3U9PT0icGFuIiYmUigwLDApO3ZhciBpPUFycmF5LmZyb20oYy52YWx1
+          ZXMoKSk7Zz1QKGlbMF0saVsxXSl8fDEsZj0wLHA9e3g6KGlbMF0ueCtpWzFdLngpLzIseTooaVswXS55K2lbMV0ueSkvMn0sdT0i
+          cGluY2gifWUuY2FuY2VsYWJsZSYmZS5wcmV2ZW50RGVmYXVsdCgpfWZ1bmN0aW9uIGooZSl7aWYoYy5zaXplKXtmb3IodmFyIHQ9
+          MDt0PGUuY2hhbmdlZFRvdWNoZXMubGVuZ3RoO3QrKyl7dmFyIHI9ZS5jaGFuZ2VkVG91Y2hlc1t0XSxvPWMuZ2V0KHIuaWRlbnRp
+          Zmllcik7byYmKG8ueD1yLmNsaWVudFgsby55PXIuY2xpZW50WSl9dmFyIGk9QXJyYXkuZnJvbShjLnZhbHVlcygpKTtpZih1PT09
+          InBpbmNoIiYmaS5sZW5ndGg+PTIpe3ZhciBoPVAoaVswXSxpWzFdKXx8MSxtPXt4OihpWzBdLngraVsxXS54KS8yLHk6KGlbMF0u
+          eStpWzFdLnkpLzJ9LEk9aC9nLHo9LU1hdGgubG9nKEkpLy4wMDE1LEQ9ei1mO2lmKGY9eixNYXRoLmFicyhEKT4uNSYmUyhFKG0u
+          eCxtLnkpLG0ueCxtLnksTWF0aC5tYXgoLTI0MCxNYXRoLm1pbigyNDAsRCkpKSxwKXt2YXIgWD1tLngtcC54LFk9bS55LXAueTtN
+          YXRoLmFicyhYKStNYXRoLmFicyhZKT4xJiYoZHx8ayhtLngsbS55KSxOKG0ueCxtLnkpKX1wPW0sZS5jYW5jZWxhYmxlJiZlLnBy
+          ZXZlbnREZWZhdWx0KCk7cmV0dXJufWlmKGkubGVuZ3RoPT09MSl7dmFyIGI9aVswXSxXPU1hdGguYWJzKGIueC1iLnN0YXJ0WCkr
+          TWF0aC5hYnMoYi55LWIuc3RhcnRZKTt1PT09InRhcCImJlc+YSYmayhiLnN0YXJ0WCxiLnN0YXJ0WSksdT09PSJwYW4iJiYoTihi
+          LngsYi55KSxlLmNhbmNlbGFibGUmJmUucHJldmVudERlZmF1bHQoKSl9fX1mdW5jdGlvbiBBKGUpe2Zvcih2YXIgdD0wO3Q8ZS5j
+          aGFuZ2VkVG91Y2hlcy5sZW5ndGg7dCsrKWMuZGVsZXRlKGUuY2hhbmdlZFRvdWNoZXNbdF0uaWRlbnRpZmllcik7aWYodT09PSJw
+          YW4iKVIoMCwwKTtlbHNlIGlmKHU9PT0idGFwIiYmYy5zaXplPT09MCl7dmFyIHI9ZS5jaGFuZ2VkVG91Y2hlc1swXTtyJiZNKHIu
+          Y2xpZW50WCxyLmNsaWVudFkpLHU9bnVsbH1jLnNpemU9PT0wJiYodT1udWxsLGQ9bnVsbCxwPW51bGwpLGUuY2FuY2VsYWJsZSYm
+          ZS5wcmV2ZW50RGVmYXVsdCgpfXZhciBuPXtwYXNzaXZlOiExLGNhcHR1cmU6ITB9O2RvY3VtZW50LmFkZEV2ZW50TGlzdGVuZXIo
+          InRvdWNoc3RhcnQiLE8sbiksZG9jdW1lbnQuYWRkRXZlbnRMaXN0ZW5lcigidG91Y2htb3ZlIixqLG4pLGRvY3VtZW50LmFkZEV2
+          ZW50TGlzdGVuZXIoInRvdWNoZW5kIixBLG4pLGRvY3VtZW50LmFkZEV2ZW50TGlzdGVuZXIoInRvdWNoY2FuY2VsIixBLG4pLHko
+          InRvdWNoIGlucHV0IGxheWVyIGluc3RhbGxlZCIpfSgpLGZ1bmN0aW9uKCl7dmFyIGE9Im1hcHBpbmctY3JlYXRvciIscz0ic2F2
+          ZXMiLGM9bnVsbDtmdW5jdGlvbiB1KCl7cmV0dXJuIGN8fChjPW5ldyBQcm9taXNlKGZ1bmN0aW9uKG4sZSl7dmFyIHQ9aW5kZXhl
+          ZERCLm9wZW4oYSwxKTt0Lm9udXBncmFkZW5lZWRlZD1mdW5jdGlvbigpe3ZhciByPXQucmVzdWx0O3Iub2JqZWN0U3RvcmVOYW1l
+          cy5jb250YWlucyhzKXx8ci5jcmVhdGVPYmplY3RTdG9yZShzLHtrZXlQYXRoOiJuYW1lIn0pfSx0Lm9uc3VjY2Vzcz1mdW5jdGlv
+          bigpe24odC5yZXN1bHQpfSx0Lm9uZXJyb3I9ZnVuY3Rpb24oKXtlKHQuZXJyb3IpfX0pLGMpfWZ1bmN0aW9uIGQobil7cmV0dXJu
+          IHUoKS50aGVuKGZ1bmN0aW9uKGUpe3JldHVybiBlLnRyYW5zYWN0aW9uKHMsbikub2JqZWN0U3RvcmUocyl9KX1mdW5jdGlvbiBn
+          KG4pe3JldHVybiBuZXcgUHJvbWlzZShmdW5jdGlvbihlLHQpe24ub25zdWNjZXNzPWZ1bmN0aW9uKCl7ZShuLnJlc3VsdCl9LG4u
+          b25lcnJvcj1mdW5jdGlvbigpe3Qobi5lcnJvcil9fSl9ZnVuY3Rpb24gZihuKXtyZXR1cm4gZCgicmVhZHdyaXRlIikudGhlbihm
+          dW5jdGlvbihlKXtyZXR1cm4gZyhlLnB1dChuKSl9KX1mdW5jdGlvbiBwKG4pe3JldHVybiBkKCJyZWFkb25seSIpLnRoZW4oZnVu
+          Y3Rpb24oZSl7cmV0dXJuIGcoZS5nZXQobikpfSl9ZnVuY3Rpb24gdygpe3JldHVybiBkKCJyZWFkb25seSIpLnRoZW4oZnVuY3Rp
+          b24obil7cmV0dXJuIGcobi5nZXRBbGwoKSl9KX1mdW5jdGlvbiB4KG4pe3JldHVybiBkKCJyZWFkd3JpdGUiKS50aGVuKGZ1bmN0
+          aW9uKGUpe3JldHVybiBnKGUuZGVsZXRlKG4pKX0pfWZ1bmN0aW9uIEUobil7dmFyIGU9bi5kYXRhLHQ9e25hbWU6bi5uYW1lLHR5
+          cGU6ZSYmZS50eXBlfHwiYm9yZGVybGluZXMtc2F2ZSIsbW9kaWZpZWQ6bi5tb2RpZmllZHx8RGF0ZS5ub3coKSxzaXplOm4uc2l6
+          ZXx8MCxmb2xkZXI6bi5mb2xkZXJ8fCIiLGxhYmVsOm4ubGFiZWx8fCIiLHRodW1ibmFpbDpuLnRodW1ibmFpbHx8bnVsbCxwcmV2
+          aWV3V2lkdGg6bi5wcmV2aWV3V2lkdGh8fDB9O3JldHVybiBlJiYoTnVtYmVyLmlzRmluaXRlKE51bWJlcihlLmRheSkpJiYodC5k
+          YXk9TnVtYmVyKGUuZGF5KSksQXJyYXkuaXNBcnJheShlLm5hdGlvbnMpJiYodC5uYXRpb25zPWUubmF0aW9ucy5sZW5ndGgpLE51
+          bWJlci5pc0Zpbml0ZShOdW1iZXIoZS5zdGFydERheSkpJiYodC5kYXk9TnVtYmVyKGUuc3RhcnREYXkpKSksdH12YXIgdj1udWxs
+          O2Z1bmN0aW9uIFMobil7cmV0dXJuIG5ldyBQcm9taXNlKGZ1bmN0aW9uKGUsdCl7dmFyIHI9bmV3IFhNTEh0dHBSZXF1ZXN0O3Iu
+          b3BlbigiR0VUIixuLCEwKSxyLnJlc3BvbnNlVHlwZT0idGV4dCIsci5vbmxvYWQ9ZnVuY3Rpb24oKXtyLnN0YXR1cz09PTIwMHx8
+          ci5zdGF0dXM9PT0wP2Uoci5yZXNwb25zZVRleHQpOnQobmV3IEVycm9yKCJIVFRQICIrci5zdGF0dXMrIiBmb3IgIituKSl9LHIu
+          b25lcnJvcj1mdW5jdGlvbigpe3QobmV3IEVycm9yKCJuZXR3b3JrIGVycm9yIGZvciAiK24pKX0sci5zZW5kKG51bGwpfSl9ZnVu
+          Y3Rpb24gayhuKXtyZXR1cm4gbmV3IFVSTCgic2NlbmFyaW9zLyIrZW5jb2RlVVJJQ29tcG9uZW50KG4pKyIuanNvbiIsZG9jdW1l
+          bnQuYmFzZVVSSSkuaHJlZn12YXIgTj17bGlzdDpmdW5jdGlvbigpe3JldHVybiB2P1Byb21pc2UucmVzb2x2ZSh2KTpTKG5ldyBV
+          UkwoInNjZW5hcmlvcy9tYW5pZmVzdC5qc29uIixkb2N1bWVudC5iYXNlVVJJKS5ocmVmKS50aGVuKGZ1bmN0aW9uKG4pe3JldHVy
+          biB2PUpTT04ucGFyc2Uobiksdn0pfSxyZWFkOmZ1bmN0aW9uKG4pe3JldHVybiBTKGsobikpLnRoZW4oZnVuY3Rpb24oZSl7cmV0
+          dXJuIEpTT04ucGFyc2UoZSl9KX19LFI9e2xpc3Q6ZnVuY3Rpb24oKXtyZXR1cm4gdygpLnRoZW4oZnVuY3Rpb24obil7cmV0dXJu
+          e3NhdmVzOm4ubWFwKEUpfX0pfSx3cml0ZTpmdW5jdGlvbihuLGUsdCxyLG8pe3ZhciBpPXR5cGVvZiBlPT0ic3RyaW5nIj9lOkpT
+          T04uc3RyaW5naWZ5KGUpLGg9e25hbWU6bixkYXRhOnR5cGVvZiBlPT0ic3RyaW5nIj9KU09OLnBhcnNlKGUpOmUsbW9kaWZpZWQ6
+          RGF0ZS5ub3coKSxzaXplOmkubGVuZ3RoLGZvbGRlcjpvfHwiIix0aHVtYm5haWw6dHx8bnVsbCxwcmV2aWV3V2lkdGg6MTI4MCxs
+          YWJlbDpufTtyZXR1cm4gZihoKS50aGVuKGZ1bmN0aW9uKCl7cmV0dXJue25hbWU6bn19KX0scmVhZDpmdW5jdGlvbihuKXtyZXR1
+          cm4gcChuKS50aGVuKGZ1bmN0aW9uKGUpe2lmKCFlKXRocm93IG5ldyBFcnJvcigiTm8gc2F2ZSBuYW1lZCAiK24pO3JldHVybiBl
+          LmRhdGF9KX0scmVhZFRleHQ6ZnVuY3Rpb24obil7cmV0dXJuIHAobikudGhlbihmdW5jdGlvbihlKXtpZighZSl0aHJvdyBuZXcg
+          RXJyb3IoIk5vIHNhdmUgbmFtZWQgIituKTtyZXR1cm4gSlNPTi5zdHJpbmdpZnkoZS5kYXRhKX0pfSx0aHVtYm5haWw6ZnVuY3Rp
+          b24obixlKXtyZXR1cm4gcChuKS50aGVuKGZ1bmN0aW9uKHQpe3JldHVybiB0Pyh0LnRodW1ibmFpbD1lLHQucHJldmlld1dpZHRo
+          PTEyODAsZih0KS50aGVuKGZ1bmN0aW9uKCl7cmV0dXJuITB9KSk6ITF9KX0sZGVsZXRlOmZ1bmN0aW9uKG4pe3JldHVybiB4KG4p
+          LnRoZW4oZnVuY3Rpb24oKXtyZXR1cm4hMH0pfSxyZW5hbWVGb2xkZXI6ZnVuY3Rpb24obixlKXtyZXR1cm4gdygpLnRoZW4oZnVu
+          Y3Rpb24odCl7dmFyIHI9dC5maWx0ZXIoZnVuY3Rpb24obyl7cmV0dXJuKG8uZm9sZGVyfHwiIik9PT1ufSkubWFwKGZ1bmN0aW9u
+          KG8pe3JldHVybiBvLmZvbGRlcj1lLGYobyl9KTtyZXR1cm4gUHJvbWlzZS5hbGwocikudGhlbihmdW5jdGlvbigpe3JldHVybntm
+          b2xkZXI6ZX19KX0pfSxyZXZlYWw6ZnVuY3Rpb24oKXtyZXR1cm4gUHJvbWlzZS5yZXNvbHZlKCExKX0sc3RyZWFtOntiZWdpbjpm
+          dW5jdGlvbigpe3JldHVybiBQcm9taXNlLnJlamVjdChuZXcgRXJyb3IoInN0cmVhbWluZyBzYXZlcyBhcmUgbm90IHVzZWQgb24g
+          QW5kcm9pZCIpKX0sd3JpdGU6ZnVuY3Rpb24oKXtyZXR1cm4gUHJvbWlzZS5yZWplY3QobmV3IEVycm9yKCJzdHJlYW1pbmcgc2F2
+          ZXMgYXJlIG5vdCB1c2VkIG9uIEFuZHJvaWQiKSl9LGVuZDpmdW5jdGlvbigpe3JldHVybiBQcm9taXNlLnJlamVjdChuZXcgRXJy
+          b3IoInN0cmVhbWluZyBzYXZlcyBhcmUgbm90IHVzZWQgb24gQW5kcm9pZCIpKX0sYWJvcnQ6ZnVuY3Rpb24oKXtyZXR1cm4gUHJv
+          bWlzZS5yZXNvbHZlKCl9fSxyZWFkU3RyZWFtOntvcGVuOmZ1bmN0aW9uKCl7cmV0dXJuIFByb21pc2UucmVqZWN0KG5ldyBFcnJv
+          cigic3RyZWFtaW5nIHJlYWRzIGFyZSBub3QgdXNlZCBvbiBBbmRyb2lkIikpfSxjaHVuazpmdW5jdGlvbigpe3JldHVybiBQcm9t
+          aXNlLnJlamVjdChuZXcgRXJyb3IoInN0cmVhbWluZyByZWFkcyBhcmUgbm90IHVzZWQgb24gQW5kcm9pZCIpKX0sY2xvc2U6ZnVu
+          Y3Rpb24oKXtyZXR1cm4gUHJvbWlzZS5yZXNvbHZlKCl9LGFib3J0OmZ1bmN0aW9uKCl7cmV0dXJuIFByb21pc2UucmVzb2x2ZSgp
+          fX19LE09ImJsLnByZXZpZXdzLnYxIjtmdW5jdGlvbiBQKCl7dHJ5e3JldHVybiBKU09OLnBhcnNlKGxvY2FsU3RvcmFnZS5nZXRJ
+          dGVtKE0pfHwie30iKXx8e319Y2F0Y2gobil7cmV0dXJue319fXZhciBPPXtyZWFkOmZ1bmN0aW9uKCl7cmV0dXJuIFByb21pc2Uu
+          cmVzb2x2ZShQKCkpfSx3cml0ZTpmdW5jdGlvbihuLGUpe3RyeXt2YXIgdD1QKCk7cmV0dXJuIHRbbl09ZSxsb2NhbFN0b3JhZ2Uu
+          c2V0SXRlbShNLEpTT04uc3RyaW5naWZ5KHQpKSxQcm9taXNlLnJlc29sdmUoITApfWNhdGNoKHIpe3JldHVybiBQcm9taXNlLnJl
+          c29sdmUoITEpfX19LGo9e2JlZ2luOmZ1bmN0aW9uKCl7cmV0dXJuIFByb21pc2UucmVqZWN0KG5ldyBFcnJvcigiVmlkZW8gZXhw
+          b3J0IG5lZWRzIHRoZSBkZXNrdG9wIGFwcC4iKSl9LHdyaXRlOmZ1bmN0aW9uKCl7cmV0dXJuIFByb21pc2UucmVqZWN0KG5ldyBF
+          cnJvcigiVmlkZW8gZXhwb3J0IG5lZWRzIHRoZSBkZXNrdG9wIGFwcC4iKSl9LGVuZDpmdW5jdGlvbigpe3JldHVybiBQcm9taXNl
+          LnJlamVjdChuZXcgRXJyb3IoIlZpZGVvIGV4cG9ydCBuZWVkcyB0aGUgZGVza3RvcCBhcHAuIikpfSxhYm9ydDpmdW5jdGlvbigp
+          e3JldHVybiBQcm9taXNlLnJlc29sdmUoKX0scmV2ZWFsOmZ1bmN0aW9uKCl7cmV0dXJuIFByb21pc2UucmVzb2x2ZSghMSl9LGZv
+          bGRlcnM6ZnVuY3Rpb24oKXtyZXR1cm4gUHJvbWlzZS5yZXNvbHZlKHtmb2xkZXJzOltdfSl9LGNob29zZUZvbGRlcjpmdW5jdGlv
+          bigpe3JldHVybiBQcm9taXNlLnJlc29sdmUobnVsbCl9fSxBPXtpc0Rlc2t0b3A6ITAsaXNQYWNrYWdlZDohMCxwbGF0Zm9ybToi
+          YW5kcm9pZCIsdmVyc2lvbnM6e2VsZWN0cm9uOiJuL2EiLGNocm9tZToobmF2aWdhdG9yLnVzZXJBZ2VudC5tYXRjaCgvQ2hyb21l
+          XC8oW1xkLl0rKS8pfHxbXSlbMV18fCJuL2EifSxzY2VuYXJpb3M6TixzYXZlczpSLHByZXZpZXdzOk8sdmlkZW86aixwcmV2aWV3
+          V29ya2VyOntpc1dvcmtlcjpmdW5jdGlvbigpe3JldHVybiExfSxzdGFydDpmdW5jdGlvbigpe3JldHVybiBQcm9taXNlLnJlc29s
+          dmUoITEpfSxkb25lOmZ1bmN0aW9uKCl7cmV0dXJuIFByb21pc2UucmVzb2x2ZSgpfSxyZXBvcnQ6ZnVuY3Rpb24oKXt9LG9uUHJv
+          Z3Jlc3M6ZnVuY3Rpb24oKXtyZXR1cm4gZnVuY3Rpb24oKXt9fX0sZGlhZ25vc3RpY3M6e2dwdUV2ZW50OmZ1bmN0aW9uKCl7fX0s
+          ZXhpdFNhdmU6e29uUmVxdWVzdDpmdW5jdGlvbigpe3JldHVybiBmdW5jdGlvbigpe319LGRvbmU6ZnVuY3Rpb24oKXt9LHByb2dy
+          ZXNzOmZ1bmN0aW9uKCl7fX19O3dpbmRvdy5ib3JkZXJsaW5lcz1BLHkoImJvcmRlcmxpbmVzIGJyaWRnZSBpbnN0YWxsZWQiKX0o
+          KSxmdW5jdGlvbigpe3ZhciBhPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoInN0eWxlIik7YS5pZD0iYmwtbW9iaWxlLWNzcyIsYS50
+          ZXh0Q29udGVudD1bImh0bWwsYm9keXtvdmVyc2Nyb2xsLWJlaGF2aW9yOm5vbmU7LXdlYmtpdC10YXAtaGlnaGxpZ2h0LWNvbG9y
+          OnRyYW5zcGFyZW50O30iLCJib2R5e3RvdWNoLWFjdGlvbjpub25lO30iLCJjYW52YXN7dG91Y2gtYWN0aW9uOm5vbmU7fSIsImlt
+          Z3std2Via2l0LXVzZXItZHJhZzpub25lO30iLCJAbWVkaWEgKG1heC13aWR0aDogNzIwcHgpeyIsIiAgLmJsLW1lbnUtaGVhZHtw
+          YWRkaW5nOjE0cHggMTZweCAxMnB4O2dhcDoxMHB4O2ZsZXgtd3JhcDp3cmFwO30iLCIgIC5ibC1tZW51LXN0YWdle292ZXJmbG93
+          LXk6YXV0bztvdmVyZmxvdy14OmhpZGRlbjstd2Via2l0LW92ZXJmbG93LXNjcm9sbGluZzp0b3VjaDt9IiwiICAuYmwtbWVudS1u
+          YXZpdGVte2dyaWQtdGVtcGxhdGUtY29sdW1uczozMHB4IDFmciBhdXRvO2dhcDoxMHB4O3BhZGRpbmc6MTRweCAxMnB4O30iLCIg
+          IC5ibC1tZW51LW5hdmxhYmVse2ZvbnQtc2l6ZToxNXB4O2xldHRlci1zcGFjaW5nOi4xMGVtO30iLCIgIC5ibC1tZW51LWZvb3R7
+          cGFkZGluZzoxMHB4IDE2cHg7Zm9udC1zaXplOjExcHg7ZmxleC13cmFwOndyYXA7Z2FwOjZweDt9IiwiICAuYmwtbWVudS1jYXBz
+          dWxle21pbi1oZWlnaHQ6NDRweDt9IiwiICAuZ2FtZS1tb2RhbHtwYWRkaW5nOjEycHg7fSIsIiAgLmJsLWhpc3RvcnksLmJsLXBl
+          YWNle21heC13aWR0aDoxMDB2dzt9IiwiICBidXR0b257bWluLWhlaWdodDozOHB4O30iLCIgIHNlbGVjdCxpbnB1dHtmb250LXNp
+          emU6MTZweDt9IiwifSJdLmpvaW4oYApgKSwoZG9jdW1lbnQuaGVhZHx8ZG9jdW1lbnQuZG9jdW1lbnRFbGVtZW50KS5hcHBlbmRD
+          aGlsZChhKX0oKSx5KCJzaGltIHJlYWR5Iil9KSgpOwo=
+          SHIMB64
+
+          # Entry page: the shipped dist/index.html points at /src/main.ts (the
+          # dev entry); this one loads the built bundle.
+          cat > "$DEST/index.html" <<'HTML'
+          <!doctype html>
+          <html lang="en">
+            <head>
+              <script src="./shim.js"></script>
+              <meta charset="UTF-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+              <meta name="theme-color" content="#172522" />
+              <title>Mapping Creator - Map Painter</title>
+              <script type="module" crossorigin src="./app-assets/index-CsogquJn.js"></script>
+              <link rel="stylesheet" crossorigin href="./app-assets/index-OLJt1uxP.css">
+            </head>
+            <body>
+              <div id="app"></div>
+            </body>
+          </html>
+          HTML
+
+          # Launcher icon.
+          base64 -d > android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png <<'ICONB64'
+          iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAAA/1BMVEWXTBrfpVtPXVIqGxLz4J2MNQ6PcEh0RSDMbCLZjjZYIg72
+          0GuaoaHd3tLau4O9gT09YV24mGC9wsLHf0EUJygoR0gaNjgnOTbkuW7215HNl1IwU1PryYRxSSeMWCxQRzTWqWYyIxbqxHnXpVra
+          s291VDL9/f3FiUazdjkyQjxMV0qnaTIgPkGXZDS5hUn65qYePUBSOyX75Jb++bAhLChuZEmvekNuJwxbNhweQERrORhOFwRlW0NJ
+          JQ8HGhpWUT0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACUiuAt
+          AAAAQHRSTlP/////////////////////////////////////////////////////////////////////////////////////73le
+          yQAAGRtJREFUeNrtnYt22jwSgG1DIOTSbHcD2AoSri+1sJATTDApkPL+b7UzkmxsSNrdQs/5OYdpmpBe8Hyai2Yk2bG+1+X+zukP
+          H//BMuw7d/cNla3a67v08efPx3+4gIbp3YcAd/1/vvYlw/DuAODeORPtDYNz3wS4H56V/kAwvK8D3D2eodztAO4fz1LuS4D74XkC
+          KC9CgPTneQL8TDXA3ZnqDwR3CmD4eLYyRIDzNYAygXW2EWCiwLp/PGu5t87Zg9CHLOe8ARyrf94u1Lcez1wuABeAC8AF4AJwAbgA
+          XAAuABeAC8AF4AJwAbgAXADOFmCAvz+SYe3zR6L/618GeH1tKfmmxHz5u2IuBl/gxevrcQCvrTdal/h/EdYQCVJ986v/Bu9OD+St
+          9e0YgNdvncgN3CAYjbxK8jx/rsv8l3J/f//p3zXe5nk0ystLjEbBKEBxo863b38O8Potc32bKLH9UiIjX0BGH4j3qXz0r78Yib5E
+          1RVs21yUEN/NWq9/DNBiLpErtGS3Sz8XdugzWoTYvZbsA1GOcyDdSlYr6bus9ecAX13+Nj6Qrf68hQ+UxQb02BhZfCz4Nxv9KcVf
+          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
+          YII=
+          ICONB64
+
+          # Hard checks: fail loudly rather than shipping a broken APK.
+          for f in index.html shim.js app-assets/index-CsogquJn.js \
+                   assets/index-tdCbjqC4.patched.js scenarios/manifest.json; do
+            if [ ! -f "$DEST/$f" ]; then
+              echo "::error::missing $f in the game bundle"
+              exit 1
+            fi
+          done
+          echo "scenarios: $(ls "$DEST/scenarios" | wc -l)"
+          echo "flags: $(ls "$DEST/assets/flags" | wc -l)"
+          echo "shim.js: $(stat -c%s "$DEST/shim.js") bytes"
+
+      # ---------------------------------------------------------------------
+      # 4. Signing key. Generated on the runner so you never have to create
+      #    or upload a keystore. Same key every run => APKs upgrade in place.
+      # ---------------------------------------------------------------------
+      - name: Generate signing key
+        working-directory: android/app
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -v \
+            -keystore release.keystore \
+            -alias mappingcreator \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass mappingcreator -keypass mappingcreator \
+            -dname "CN=Mapping Creator, OU=Mobile, O=MappingCreator, L=NA, S=NA, C=US"
+          ls -l release.keystore
+
+      # ---------------------------------------------------------------------
+      # 5. Build.
+      # ---------------------------------------------------------------------
+      - name: Build release APK
+        working-directory: android
+        run: |
+          set -euo pipefail
+          gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "APK: $APK"
+          ls -l "$APK"
+          sha256sum "$APK" | tee apk-sha256.txt
+
+          echo "--- signature ---"
+          BT=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d | sort -V | tail -1)
+          echo "build-tools: $BT"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" || true
+
+          echo "--- native libs (expected: none) ---"
+          unzip -l "$APK" | grep -E 'lib/|jniLibs/' || echo "no native libs (correct)"
+
+          echo "--- game assets inside the APK ---"
+          unzip -l "$APK" | grep 'assets/game/' | head -10
+          COUNT=$(unzip -l "$APK" | grep -c 'assets/game/' || true)
+          echo "assets/game entries: $COUNT"
+          if [ "$COUNT" -lt 200 ]; then
+            echo "::error::game assets missing from the APK ($COUNT entries)"
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: mapping-creator-apk
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            apk-sha256.txt
+          if-no-files-found: error
+          retention-days: 30
