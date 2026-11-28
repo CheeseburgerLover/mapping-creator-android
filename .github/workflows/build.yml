@@ -9,10 +9,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extract project ZIP
+      - name: Extract project
         run: |
           unzip -q mapping-creator-android.zip -d project
 
@@ -32,7 +32,7 @@ jobs:
         working-directory: project
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
-        run: eas init --account exponents --non-interactive
+        run: eas init --account exponents --force --non-interactive
 
       - name: Build Android APK
         working-directory: project
