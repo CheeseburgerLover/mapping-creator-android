@@ -1,0 +1,39 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Unzip project"
+        run: unzip your-expo-project.zip -d project
+      - name: "Checkout"
+        uses: actions/checkout@v3
+        with:
+          path: project
+      - name: "Setup Node.js"
+        uses: actions/setup-node@v3
+        with:
+          node-version: 18.x
+      - name: "Setup EAS CLI"
+        uses: mishkeTz/expo-github-actions@v1
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+      - name: "Install dependencies"
+        run: cd project && yarn install
+      - name: "Build APK"
+        run: cd project && eas build --platform android --profile preview --non-interactive --output=apk
+      - name: "Download build artifact"
+        run: |
+          cd project
+          eas build:list --platform android --limit 1 --json > build.json
+          BUILD_URL=$(jq -r '.[0].artifacts.buildUrl' build.json)
+          curl -o app.apk "$BUILD_URL"
+      - name: "Upload APK as artifact"
+        uses: actions/upload-artifact@v3
+        with:
+          name: app-apk
+          path: project/app.apk
