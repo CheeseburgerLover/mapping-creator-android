@@ -9,11 +9,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract project
-        run: unzip -q mapping-creator-android.zip -d project
+      - name: Extract project ZIP
+        run: |
+          unzip -q mapping-creator-android.zip -d project
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -22,7 +23,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: project
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
       - name: Install EAS CLI
         run: npm install -g eas-cli
@@ -33,7 +34,7 @@ jobs:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
         run: eas init --account exponents --non-interactive
 
-      - name: Build APK
+      - name: Build Android APK
         working-directory: project
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
